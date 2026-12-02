@@ -1,15 +1,29 @@
 -- Dungeon Quest Guide: the window (the dungeon list, and the guide's steps),
 -- the minimap button, /dqg, and a Guide button on the Dungeon Journal's quest
 -- list for when the journal is open anyway.
+--
+-- The window is drawn in Forever's own art, like Bag Ledger and Skin to Win
+-- (ns.ART in Core.lua): the bank's stone, the list in a bronze-framed sheet,
+-- headings on bands, one card a row. The list is a table of dungeons (levels,
+-- bosses, quests); the guide is numbered step cards, the step you're on lit,
+-- with a bar for how many quests are picked up or done. Drag the corner to
+-- make it taller.
 local ADDON, ns = ...
 
 local UI = {}
 ns.UI = UI
 
-local WIDTH, HEIGHT = 360, 470
+local ART, Art = ns.ART, ns.Art
+local ROW_WIDTH = 362
+local WIDTH = ROW_WIDTH + 52
+local DEFAULT_H, MIN_H, MAX_H = 520, 340, 1100
 local HEADER_LEFT, HEADER_RIGHT = 62, 14
-local ROW_WIDTH = WIDTH - 20 - 16 - 22
-local ROW_HEIGHT, HEADING_HEIGHT = 36, 22
+local TOP = 80                    -- where the sheet starts
+local FOOT = 36                   -- the arrow switches and Turn off, under the sheet
+local STEP_H, LINE_H, BAND_H = 38, 26, 22
+local BAR_W = 150
+-- the dungeon list's columns: x and width inside a row
+local COL = { icon = 8, name = 36, nameW = 152, levels = 194, levelsW = 50, bosses = 250, bossesW = 50, quests = 306, questsW = 46 }
 
 local GOLD, WHITE, GREY, GREEN, RED = "|cffffd100", "|cffffffff", "|cff9d9d9d", "|cff40ff40", "|cffff6060"
 
@@ -111,29 +125,41 @@ local function RowTooltip(row)
     GameTooltip:Show()
 end
 
+local function Text(parent, font)
+    local fs = parent:CreateFontString(nil, "OVERLAY", font or "GameFontHighlightSmall")
+    fs:SetJustifyH("LEFT")
+    fs:SetWordWrap(false)
+    return fs
+end
+
+-- One card: a dungeon (one line, with its columns) or a step (number, icon,
+-- what to do, and where under it). The step you're on is lit.
 local function NewRow(parent)
     local row = CreateFrame("Button", nil, parent)
-    row:SetSize(ROW_WIDTH, ROW_HEIGHT)
+    row:SetSize(ROW_WIDTH, STEP_H)
     row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    row.lit = row:CreateTexture(nil, "BACKGROUND")
+    row.card = row:CreateTexture(nil, "BACKGROUND")
+    row.card:SetAllPoints()
+    Art(row.card, ART.row, 8, 1, 1, 1, 0.03)
+    row.lit = row:CreateTexture(nil, "BORDER")
     row.lit:SetAllPoints()
-    row.lit:SetColorTexture(1, 0.82, 0, 0.12)
+    Art(row.lit, ART.rowOn, 8, 1, 0.82, 0, 0.12)
+    row.lit:SetAlpha(0.8)
     row.hl = row:CreateTexture(nil, "HIGHLIGHT")
     row.hl:SetAllPoints()
-    row.hl:SetColorTexture(1, 1, 1, 0.06)
-    row.icon = row:CreateTexture(nil, "ARTWORK")
-    row.icon:SetSize(24, 24)
-    row.icon:SetPoint("LEFT", 4, 0)
-    row.title = row:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    row.title:SetPoint("TOPLEFT", row.icon, "TOPRIGHT", 6, 2)
-    row.title:SetPoint("RIGHT", row, "RIGHT", -6, 0)
-    row.title:SetJustifyH("LEFT")
-    row.title:SetWordWrap(false)
-    row.detail = row:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    row.detail:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -2)
-    row.detail:SetPoint("RIGHT", row, "RIGHT", -6, 0)
-    row.detail:SetJustifyH("LEFT")
-    row.detail:SetWordWrap(false)
+    row.hl:SetColorTexture(1, 0.9, 0.6, 0.08)
+    row.num = Text(row, "GameFontNormal")
+    row.num:SetWidth(24)
+    row.num:SetJustifyH("CENTER")
+    row.icon = ns.SlotIcon(row, 20)
+    row.title = Text(row, "GameFontNormal")
+    row.detail = Text(row)
+    row.levels = Text(row)
+    row.levels:SetJustifyH("RIGHT")
+    row.bosses = Text(row)
+    row.bosses:SetJustifyH("RIGHT")
+    row.quests = Text(row)
+    row.quests:SetJustifyH("RIGHT")
     row:SetScript("OnEnter", RowTooltip)
     row:SetScript("OnLeave", function() GameTooltip:Hide() end)
     row:SetScript("OnClick", function(self, button)
@@ -153,14 +179,56 @@ local function NewRow(parent)
     return row
 end
 
+-- A heading on the band art, with words on the left and, for the dungeon
+-- list, the column names; or (wrap) a note in plain words.
 local function NewHeading(parent)
-    local h = parent:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
-    h:SetJustifyH("LEFT")
-    h:SetWidth(ROW_WIDTH)
+    local h = CreateFrame("Frame", nil, parent)
+    h:SetSize(ROW_WIDTH, BAND_H)
+    h.band = h:CreateTexture(nil, "BACKGROUND")
+    h.band:SetAllPoints()
+    Art(h.band, ART.head, nil, 0.16, 0.12, 0.08, 0.9)
+    h.label = Text(h, "GameFontNormalSmall")
+    h.label:SetPoint("LEFT", 8, 0)
+    h.label:SetWidth(ROW_WIDTH - 16)
+    h.cols = {}
+    for i, c in ipairs({ { COL.levels, COL.levelsW, "Levels" }, { COL.bosses, COL.bossesW, "Bosses" }, { COL.quests, COL.questsW, "Quests" } }) do
+        local fs = Text(h, "GameFontNormalSmall")
+        fs:SetPoint("LEFT", c[1], 0)
+        fs:SetWidth(c[2])
+        fs:SetJustifyH("RIGHT")
+        fs:SetText(c[3])
+        h.cols[i] = fs
+    end
     return h
 end
 
+-- A stat bar in Forever's art: Set(share) sizes the fill.
+local function Bar(parent)
+    local back = parent:CreateTexture(nil, "ARTWORK")
+    back:SetSize(BAR_W, 16)
+    Art(back, ART.barBack, 10, 0, 0, 0, 0.6)
+    local fill = parent:CreateTexture(nil, "OVERLAY")
+    fill:SetHeight(8)
+    fill:SetPoint("LEFT", back, "LEFT", 5, 0)
+    back.Set = function(self, share)
+        share = math.max(0, math.min(1, share or 0))
+        fill:SetWidth(math.max(1, math.floor((BAR_W - 10) * share + 0.5)))
+        fill:SetShown(share > 0)
+        Art(fill, share >= 1 and ART.barWhite or ART.barGreen, nil, 0.3, 0.8, 0.2, 1)
+        if share >= 1 then fill:SetVertexColor(1, 0.82, 0.2) else fill:SetVertexColor(1, 1, 1) end
+    end
+    back.fill = fill
+    return back
+end
+
 ------------------------------------------------------------------ the window
+
+local function SavePlace(frame)
+    local point, _, relPoint, x, y = frame:GetPoint(1)
+    if point then ns.DB().window = { point, relPoint, x, y } end
+    local h = tonumber(frame:GetHeight())
+    if h then ns.DB().height = math.floor(h + 0.5) end
+end
 
 local function Build()
     if window then return window end
@@ -168,7 +236,9 @@ local function Build()
     local ok, frame = pcall(CreateFrame, "Frame", name, UIParent, "PortraitFrameTemplate")
     if not ok or not frame then frame = CreateFrame("Frame", name, UIParent, "BasicFrameTemplateWithInset") end
     if UISpecialFrames then table.insert(UISpecialFrames, name) end
-    frame:SetSize(WIDTH, HEIGHT)
+    local height = tonumber(ns.DB().height)
+    height = height and math.max(MIN_H, math.min(MAX_H, height)) or DEFAULT_H
+    frame:SetSize(WIDTH, height)
     frame:SetFrameStrata("MEDIUM")
     frame:SetToplevel(true)
     frame:SetClampedToScreen(true)
@@ -178,8 +248,7 @@ local function Build()
     frame:SetScript("OnDragStart", function(self) self:StartMoving() end)
     frame:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
-        local point, _, relPoint, x, y = self:GetPoint(1)
-        ns.DB().window = { point, relPoint, x, y }
+        SavePlace(self)
     end)
     -- Closing the window keeps the guide (and its arrows) going.
     frame:SetScript("OnHide", function() if not frame.byCode then ns.CharDB().windowShown = nil end end)
@@ -192,6 +261,7 @@ local function Build()
         if UI.view == "guide" and ns.Guide.ArrowStatus() ~= self.arrowNote then UI.Update() end
     end)
     frame:Hide()
+    ns.Stone(frame)
 
     -- The dungeon (or "Dungeons"), and a button to the other view.
     frame.switch = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
@@ -206,27 +276,35 @@ local function Build()
     frame.heading:SetJustifyH("LEFT")
     frame.heading:SetWordWrap(false)
 
+    -- Under it: in the guide, a bar for the quests picked up or done; in the
+    -- list, a line of words.
+    frame.bar = Bar(frame)
+    frame.bar:SetPoint("TOPLEFT", HEADER_LEFT + 6, -56)
     frame.summary = frame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
-    frame.summary:SetPoint("TOPLEFT", HEADER_LEFT + 6, -60)
     frame.summary:SetPoint("RIGHT", frame, "RIGHT", -HEADER_RIGHT, 0)
     frame.summary:SetJustifyH("LEFT")
+    frame.summary:SetWordWrap(false)
 
-    local inset = CreateFrame("Frame", nil, frame, "InsetFrameTemplate")
-    inset:SetPoint("TOPLEFT", 10, -80)
-    inset:SetPoint("BOTTOMRIGHT", -10, 34)
+    local inset = ns.Sheet(frame)
+    inset:SetPoint("TOPLEFT", 8, -TOP)
+    inset:SetPoint("BOTTOMRIGHT", -8, FOOT)
     local scroll = CreateFrame("ScrollFrame", nil, inset, "ScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", 8, -8)
-    scroll:SetPoint("BOTTOMRIGHT", -28, 8)
+    scroll:SetPoint("TOPLEFT", 6, -6)
+    scroll:SetPoint("BOTTOMRIGHT", -28, 6)
     local content = CreateFrame("Frame", nil, scroll)
     content:SetSize(ROW_WIDTH, 10)
     scroll:SetScrollChild(content)
     frame.content, frame.rows, frame.headings = content, {}, {}
+    frame.note = content:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    frame.note:SetWidth(ROW_WIDTH - 16)
+    frame.note:SetJustifyH("LEFT")
+    frame.note:SetWordWrap(true)
 
     -- Bottom: the two arrows on or off, and Stop.
     local function Check(label, x, key, tip, available)
         local c = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
         c:SetSize(22, 22)
-        c:SetPoint("BOTTOMLEFT", x, 7)
+        c:SetPoint("BOTTOMLEFT", x, 8)
         c.label = c:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
         c.label:SetPoint("LEFT", c, "RIGHT", 1, 0)
         c.label:SetText(label)
@@ -252,10 +330,28 @@ local function Build()
 
     local stop = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     stop:SetSize(90, 22)
-    stop:SetPoint("BOTTOMRIGHT", -12, 7)
+    stop:SetPoint("BOTTOMRIGHT", -24, 8)
     stop:SetText("Turn off")
     stop:SetScript("OnClick", function() ns.Guide.Stop() end)
     frame.stop = stop
+
+    -- Taller or shorter: drag the corner.
+    if frame.SetResizable then
+        frame:SetResizable(true)
+        if frame.SetResizeBounds then frame:SetResizeBounds(WIDTH, MIN_H, WIDTH, MAX_H) end
+        local grip = CreateFrame("Button", nil, frame)
+        grip:SetSize(16, 16)
+        grip:SetPoint("BOTTOMRIGHT", -2, 2)
+        if grip.SetFrameLevel and frame.GetFrameLevel then grip:SetFrameLevel((tonumber(frame:GetFrameLevel()) or 1) + 60) end
+        grip:SetNormalTexture([[Interface\ChatFrame\UI-ChatIM-SizeGrabber-Up]])
+        grip:SetHighlightTexture([[Interface\ChatFrame\UI-ChatIM-SizeGrabber-Highlight]])
+        grip:SetPushedTexture([[Interface\ChatFrame\UI-ChatIM-SizeGrabber-Down]])
+        grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOM") end)
+        grip:SetScript("OnMouseUp", function()
+            frame:StopMovingOrSizing()
+            SavePlace(frame)
+        end)
+    end
 
     window = frame
     return frame
@@ -347,73 +443,141 @@ function UI.Update()
 
     for _, row in ipairs(window.rows) do row:Hide() row.item = nil end
     for _, h in ipairs(window.headings) do h:Hide() end
+    window.note:Hide()
 
     local y, nRow, nHead = 0, 0, 0
-    -- wrap: may run over several lines (a note, not a section heading)
-    local function Heading(text, wrap)
+    -- A section heading on a band; columns: with the dungeon list's column names.
+    local function Heading(text, columns)
         nHead = nHead + 1
         local h = window.headings[nHead] or NewHeading(window.content)
         window.headings[nHead] = h
         h:ClearAllPoints()
-        h:SetPoint("TOPLEFT", window.content, "TOPLEFT", 2, -y - 6)
-        h:SetWordWrap(wrap and true or false)
-        h:SetText(text)
+        h:SetPoint("TOPLEFT", window.content, "TOPLEFT", 0, -y)
+        h.label:SetText(text)
+        for _, fs in ipairs(h.cols) do fs:SetShown(columns and true or false) end
         h:Show()
-        local tall = wrap and (tonumber(h:GetStringHeight()) or 0) + 12 or 0
-        y = y + math.max(HEADING_HEIGHT, tall)
+        y = y + BAND_H + 3
     end
-    local function Row(item, title, detail, iconPath, current)
+    -- A note in plain words, over as many lines as it takes (one a window).
+    local function Note(text)
+        local fs = window.note
+        fs:ClearAllPoints()
+        fs:SetPoint("TOPLEFT", window.content, "TOPLEFT", 8, -y - 4)
+        fs:SetText(text)
+        fs:Show()
+        y = y + (tonumber(fs:GetStringHeight()) or 12) + 12
+    end
+    local function NextRow()
         nRow = nRow + 1
         local row = window.rows[nRow] or NewRow(window.content)
         window.rows[nRow] = row
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", window.content, "TOPLEFT", 0, -y)
+        return row
+    end
+    local function SetIcon(row, tex, x, middle)
+        row.icon:ClearAllPoints()
+        row.icon:SetPoint("LEFT", x, 0)
+        row.icon:SetTexture(tex)
+        -- the quest marks are glyphs, not pictures: no slot frame round them
+        local glyph = type(tex) == "string" and tex:find("GossipFrame", 1, true) ~= nil
+        row.icon:SetTexCoord(glyph and 0 or 0.08, glyph and 1 or 0.92, glyph and 0 or 0.08, glyph and 1 or 0.92)
+        row.icon.slot:SetShown(not glyph)
+    end
+    -- A step: its number, icon, what to do, and where or why under it.
+    local function Step(item, num, title, detail, iconPath, current)
+        local row = NextRow()
+        row:SetHeight(STEP_H)
         row.item = item
         local tex = iconPath
         if item.itemID and C_Item and C_Item.GetItemIconByID then tex = ns.Try(C_Item.GetItemIconByID, item.itemID) or tex end
-        row.icon:SetTexture(tex or ns.ICONS.pickup)
+        row.num:ClearAllPoints()
+        row.num:SetPoint("LEFT", 4, 0)
+        row.num:SetText(num or "")
+        if current then row.num:SetTextColor(1, 0.82, 0) else row.num:SetTextColor(0.6, 0.6, 0.6) end
+        SetIcon(row, tex or ns.ICONS.pickup, 32)
+        row.icon:SetSize(22, 22)
+        row.title:ClearAllPoints()
+        row.title:SetPoint("TOPLEFT", 62, -5)
+        row.title:SetPoint("RIGHT", row, "RIGHT", -8, 0)
         row.title:SetText(title)
+        row.detail:ClearAllPoints()
+        row.detail:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -3)
+        row.detail:SetPoint("RIGHT", row, "RIGHT", -8, 0)
         row.detail:SetText(detail or "")
+        row.detail:Show()
+        row.levels:Hide() row.bosses:Hide() row.quests:Hide()
         row.lit:SetShown(current and true or false)
         row:Show()
-        y = y + ROW_HEIGHT
+        y = y + STEP_H + 2
     end
 
     if listing then
         local list = DungeonNames()
-        window.summary:SetText(GREY .. "Every dungeon with quests for you, by level. Click one to be guided to its quests.|r")
+        window.bar:Hide()
+        window.summary:ClearAllPoints()
+        window.summary:SetPoint("TOPLEFT", HEADER_LEFT + 6, -58)
+        window.summary:SetPoint("RIGHT", window, "RIGHT", -HEADER_RIGHT, 0)
+        window.summary:SetText(GREY .. "Every dungeon with quests for you, by level. Click one.|r")
+        if #list > 0 then Heading("Dungeon", true) end
         for _, entry in ipairs(list) do
             local info = ns.DungeonInfo(entry.name)
             if info then
                 local guiding = dungeon == info.name
-                local detail = LevelColor(info.low, info.high) .. "Levels " .. (info.level or "?") .. "|r"
-                    .. GREY .. "  ·  Bosses " .. (info.bossLow and Range(info.bossLow, info.bossHigh) or "?")
-                    .. "  ·  " .. info.quests .. (info.quests == 1 and " quest" or " quests") .. "|r"
-                    .. (guiding and (GREEN .. "  ·  guiding|r") or "")
-                Row({ dungeonInfo = info }, (guiding and WHITE or GOLD) .. info.name .. "|r", detail, info.icon, guiding)
+                local row = NextRow()
+                row:SetHeight(LINE_H)
+                row.item = { dungeonInfo = info }
+                row.num:SetText("")
+                SetIcon(row, info.icon or "Interface\\Icons\\INV_Misc_Map_01", COL.icon)
+                row.icon:SetSize(18, 18)
+                row.title:ClearAllPoints()
+                row.title:SetPoint("LEFT", COL.name, 0)
+                row.title:SetWidth(COL.nameW)
+                row.title:SetText((guiding and WHITE or GOLD) .. info.name .. "|r")
+                row.detail:Hide()
+                local function Cell(fs, x, w, text)
+                    fs:ClearAllPoints()
+                    fs:SetPoint("LEFT", x, 0)
+                    fs:SetWidth(w)
+                    fs:SetText(text)
+                    fs:Show()
+                end
+                Cell(row.levels, COL.levels, COL.levelsW, LevelColor(info.low, info.high) .. Range(info.low, info.high) .. "|r")
+                Cell(row.bosses, COL.bosses, COL.bossesW, GREY .. (info.bossLow and Range(info.bossLow, info.bossHigh) or "?") .. "|r")
+                Cell(row.quests, COL.quests, COL.questsW, WHITE .. info.quests .. "|r")
+                row.lit:SetShown(guiding)
+                row:Show()
+                y = y + LINE_H + 2
             end
         end
-        if #list == 0 then Heading(GREY .. "No dungeon has quests for you.|r") end
+        if #list == 0 then Note(GREY .. "No dungeon has quests for you.|r") end
         window.content:SetHeight(math.max(10, y + 4))
         return
     end
 
+    -- How far along: a bar and the count beside it.
     local togo = plan.total - plan.doneCount - #plan.skipped
-    window.summary:SetText(("%s%d|r of %d quests picked up or done%s"):format(togo == 0 and GREEN or GOLD,
-        plan.doneCount, plan.total, (#plan.after > 0 and (" · " .. #plan.after .. " after the run") or "")
-        .. ((#plan.later > 0) and (" · " .. #plan.later .. " for later") or "")))
+    local counted = plan.total - #plan.skipped
+    window.bar:Show()
+    window.bar:Set(counted > 0 and plan.doneCount / counted or 1)
+    window.summary:ClearAllPoints()
+    window.summary:SetPoint("LEFT", window.bar, "RIGHT", 8, 0)
+    window.summary:SetPoint("RIGHT", window, "RIGHT", -HEADER_RIGHT, 0)
+    window.summary:SetText(("%s%d|r of %d quests%s"):format(togo == 0 and GREEN or GOLD,
+        plan.doneCount, plan.total, (#plan.after > 0 and (GREY .. " · " .. #plan.after .. " after the run|r") or "")
+        .. ((#plan.later > 0) and (GREY .. " · " .. #plan.later .. " later|r") or "")))
 
     -- No arrow on the step: say why, at the top.
     local note = ns.Guide.ArrowStatus()
     window.arrowNote = note
-    if note then Heading("|cffff9933" .. note .. "|r", true) end
+    if note then Note("|cffff9933" .. note .. "|r") end
 
     -- Every step is numbered, in the order it's done: out in the world, then
     -- inside the dungeon, then what carries on after the run. Inside the
     -- dungeon its own steps come first.
     local inside = ns.InInstance()
     local n = 0
-    local function Num(color) n = n + 1 return (color or GREY) .. n .. ". |r" end
+    local function Num() n = n + 1 return tostring(n) end
     local function Tasks()
         if #plan.tasks == 0 then return end
         local TIER_HEADINGS = { "Quest chains first", "Then the dungeon quests out in the world", "Then the dungeon" }
@@ -426,7 +590,7 @@ function UI.Update()
                 Heading(TIER_HEADINGS[task.tier] or "Steps")
             end
             local current = task == guide.current and not inside
-            local title = (current and (GREEN .. "> |r" .. Num(GREEN)) or Num()) .. (current and WHITE or GOLD) .. task.title .. "|r"
+            local title = (current and WHITE or GOLD) .. task.title .. "|r"
             local detail = task.detail or ""
             if task.forQuests[1] and task.forQuests[1] ~= task.questName then
                 detail = "for " .. task.forQuests[1] .. (detail ~= "" and (" · " .. detail) or "")
@@ -434,20 +598,20 @@ function UI.Update()
             if not task.spot and task.kind ~= "objective" and task.kind ~= "useitem" then
                 detail = RED .. "(no map spot)|r " .. detail
             end
-            Row(task, title, GREY .. detail .. "|r", task.icon, current)
+            Step(task, Num(), title, GREY .. detail .. "|r", task.icon, current)
         end
     end
     local function Inside()
         if #plan.inside > 0 then
             Heading("Inside the dungeon")
             for _, entry in ipairs(plan.inside) do
-                Row(entry, Num() .. GOLD .. entry.title .. "|r", GREY .. (entry.detail or "") .. "|r", entry.icon)
+                Step(entry, Num(), GOLD .. entry.title .. "|r", GREY .. (entry.detail or "") .. "|r", entry.icon)
             end
         end
         if #plan.have > 0 then
             Heading("In your quest log")
             for _, entry in ipairs(plan.have) do
-                Row(entry, Num() .. WHITE .. entry.name .. "|r", GREY .. (entry.detail or "") .. "|r", ns.ICONS.objective)
+                Step(entry, Num(), WHITE .. entry.name .. "|r", GREY .. (entry.detail or "") .. "|r", ns.ICONS.objective)
             end
         end
     end
@@ -455,23 +619,23 @@ function UI.Update()
     if #plan.after > 0 then
         Heading("After the dungeon")
         for _, entry in ipairs(plan.after) do
-            Row(entry, Num() .. GOLD .. entry.title .. "|r", GREY .. (entry.why or "") .. "|r", entry.icon)
+            Step(entry, Num(), GOLD .. entry.title .. "|r", GREY .. (entry.why or "") .. "|r", entry.icon)
         end
     end
     if #plan.later > 0 then
         Heading("Not yet")
         for _, entry in ipairs(plan.later) do
-            Row(entry, GREY .. entry.name .. "|r", RED .. entry.why .. "|r", ns.ICONS.pickup)
+            Step(entry, nil, GREY .. entry.name .. "|r", RED .. entry.why .. "|r", ns.ICONS.pickup)
         end
     end
     if #plan.skipped > 0 then
         Heading("Left out (right-click to put back)")
         for _, entry in ipairs(plan.skipped) do
-            Row(entry, GREY .. entry.name .. "|r", GREY .. (entry.quest.pickup or "") .. "|r", ns.ICONS.pickup)
+            Step(entry, nil, GREY .. entry.name .. "|r", GREY .. (entry.quest.pickup or "") .. "|r", ns.ICONS.pickup)
         end
     end
     if y == 0 then
-        Heading(GREEN .. "Nothing left to do for this dungeon.|r")
+        Note(GREEN .. "Nothing left to do for this dungeon.|r")
     end
     window.content:SetHeight(math.max(10, y + 4))
 end
