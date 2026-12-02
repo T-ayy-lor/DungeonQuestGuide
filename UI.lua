@@ -204,9 +204,9 @@ end
 
 -- A stat bar in Forever's art: Set(share) sizes the fill.
 local function Bar(parent)
-    local back = parent:CreateTexture(nil, "ARTWORK")
+    local back = parent:CreateTexture(nil, "ARTWORK") -- draws nothing itself: where the bar's back goes
     back:SetSize(BAR_W, 16)
-    Art(back, ART.barBack, 10, 0, 0, 0, 0.6)
+    back.capped = ns.Capped(parent, "ARTWORK", back, ART.barBack, 12, 16, 0, 0, 0, 0.6)
     local fill = parent:CreateTexture(nil, "OVERLAY")
     fill:SetHeight(8)
     fill:SetPoint("LEFT", back, "LEFT", 5, 0)
