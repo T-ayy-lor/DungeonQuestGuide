@@ -12,13 +12,16 @@ function ns.DB()
     local db = DungeonQuestGuideDB
     if db.journalArrow == nil then db.journalArrow = true end
     if db.tomtom == nil then db.tomtom = true end
+    if db.dockArrow == nil then db.dockArrow = true end -- the journal's arrow on top of the window
     return db
 end
 
 function ns.CharDB()
     DungeonQuestGuideCharDB = type(DungeonQuestGuideCharDB) == "table" and DungeonQuestGuideCharDB or {}
     local db = DungeonQuestGuideCharDB
-    db.skip = type(db.skip) == "table" and db.skip or {}
+    -- Quests can no longer be left out (2026-12-06: a right-click took steps away by
+    -- accident, with no clear way back): anything left out before comes back.
+    db.skip = nil
     return db
 end
 
@@ -50,7 +53,7 @@ local function JournalKey(spot, kind)
         .. (kind == "turnin" and "|in" or "|up") .. (spot.useItem and "|use" or "")
 end
 local followed -- the journal's key for what it was last handed
-local aimFrom -- where the character stood when a point ahead on the way was handed over
+local aimAt -- the point ahead on the way that was handed over instead of the step (nil: the step itself)
 local function HiddenInJournal()
     local char = _G.ForeverDungeonJournalCharacterDB
     local done = type(char) == "table" and type(char.arrowDone) == "table" and char.arrowDone[ns.SOURCE]
@@ -115,13 +118,18 @@ local function Dead()
 end
 Guide.deadOff = false
 local function DeadOff() return Dead() and TomTomCorpseArrow() end
+
+-- (The arrow and pin stay while the window is closed. A version that took
+-- them away with the window lasted a day: the user, "actually i need the
+-- arrow to be able to exist outside of ui". Only turning the guide off, the
+-- minimap button's right-click, takes them away.)
 Guide.WatchTomTomArrow = WatchTomTomArrow
 
 local function ClearArrows()
     local FDJ = ns.FDJ()
     if FDJ and FDJ.FollowWaypoint then ns.Try(FDJ.FollowWaypoint, ns.SOURCE, nil) end
     if tomtomUID and ns.HasTomTom() then ns.Try(_G.TomTom.RemoveWaypoint, _G.TomTom, tomtomUID) end
-    tomtomUID, pointedKey, followed, aimFrom = nil, nil, nil, nil
+    tomtomUID, pointedKey, followed, aimAt = nil, nil, nil, nil
 end
 Guide.ClearArrows = ClearArrows
 
@@ -132,17 +140,21 @@ Guide.ClearArrows = ClearArrows
 -- way to have that: it then walks the straight line whenever the character
 -- is in the spot's zone and within 1,000 yards. From farther off in the same
 -- zone (up to STRAIGHT_FAR) the journal is handed a point on the straight
--- line STEP yards ahead instead, moved on every MOVE yards walked: under 500
--- yards the journal weighs no flight (the user, 1,170 yards from Menethil
--- Harbor in the Wetlands, sent to fly from Ironforge: "definitely faster to
--- just walk"). Its arrow then says the yards to that point; the step's real
--- distance is in the window. From another zone, or farther, the journal still
--- finds the way (roads, flights, boats).
+-- line STEP yards ahead instead: under 500 yards the journal weighs no flight
+-- (the user, 1,170 yards from Menethil Harbor in the Wetlands, sent to fly
+-- from Ironforge: "definitely faster to just walk"). Its arrow then says the
+-- yards to that point. The point is handed over anew only once it is nearly
+-- reached (AHEAD_NEAR yards) or left behind (AHEAD_FAR, still under the
+-- journal's 500): every new target makes the journal start its arrow over
+-- (the user: "the arrow trying to update itself too much"), so about every
+-- 300 yards walked, not every 100. From another zone, or farther, the journal
+-- still finds the way (roads, flights, boats).
 -- Not in the three Stranglethorn ruins the journal knows wall by wall
 -- (FDJ.WALKGRIDS, world yards on continent 0): a straight line there runs
 -- into walls, and the journal's own way round them is only taken without the
 -- swim flag.
-Guide.SWIM_NEAR, Guide.STRAIGHT_FAR, Guide.STEP, Guide.MOVE = 950, 2500, 450, 100
+Guide.SWIM_NEAR, Guide.STRAIGHT_FAR, Guide.STEP = 950, 2500, 450
+Guide.AHEAD_NEAR, Guide.AHEAD_FAR = 150, 490
 local WALLED = {
     { -11812.5, 500.0, 87, 96 },     -- Ruins of Zul'Kunda
     { -12141.6667, 187.5, 74, 75 },  -- Bal'lal Ruins
@@ -201,7 +213,7 @@ end
 local function Follow(task)
     local FDJ = ns.FDJ()
     if not (ns.DB().journalArrow and FDJ and FDJ.FollowWaypoint) then
-        followed, aimFrom = nil, nil
+        followed, aimAt = nil, nil
         return
     end
     local spot = task.spot
@@ -211,21 +223,23 @@ local function Follow(task)
     copy.label = spot.label or task.detail or task.title
     copy.x, copy.y = aim.x, aim.y
     copy.swim = swim or nil -- straight there (see above)
-    followed, aimFrom = JournalKey(copy, task.kind), from
+    followed = JournalKey(copy, task.kind)
+    aimAt = from and { mapID = spot.mapID, x = aim.x, y = aim.y } or nil
     ns.Try(FDJ.FollowWaypoint, ns.SOURCE, copy, task.questName, task.kind == "turnin", nil,
         task.kind == "objective" or task.kind == "entrance" or task.kind == "item")
 end
 
--- Walked on: a point ahead moves on with the character, and the spot itself
--- is handed over once within reach (or a point ahead once out of it). An
--- arrow right-clicked away stays away.
+-- Walked on: a point ahead is handed over anew once it's nearly reached or
+-- left behind, and the spot itself once within reach (or a point ahead once
+-- out of it). An arrow right-clicked away stays away.
 local function FollowOn(task)
     if not followed or HiddenInJournal() then return end
-    local aim, _, from = JournalAim(task.spot)
-    if aimFrom and from then
-        local moved = ns.Yards(aimFrom, from)
-        if moved and moved < Guide.MOVE then return end
-    elseif not aimFrom and not from then
+    if OnTaxi() then return end -- (flying: the journal isn't given a new target every few seconds)
+    local _, _, ahead = JournalAim(task.spot)
+    if aimAt and ahead then
+        local yards = ns.Yards(nil, aimAt)
+        if yards and yards > Guide.AHEAD_NEAR and yards < Guide.AHEAD_FAR then return end
+    elseif not aimAt and not ahead then
         return
     end
     Follow(task)
@@ -291,28 +305,28 @@ end
 
 ------------------------------------------------------------------ refresh
 
-local function Skips(dungeon)
-    local skip = ns.CharDB().skip
-    skip[dungeon] = type(skip[dungeon]) == "table" and skip[dungeon] or {}
-    return skip[dungeon]
+local NO_SKIPS = {}
+local function Skips()
+    return NO_SKIPS
 end
 
-local announced, lastSignature
-local function RefreshNow(force)
-    local dungeon = Guide.Active()
-    local FDJ = ns.FDJ()
-    if not dungeon or not (FDJ and FDJ.DB and FDJ.DB[dungeon]) then
-        Guide.plan, Guide.current = nil, nil
-        ClearArrows()
-        if ns.UI then ns.UI.Update() end
-        return
-    end
-    local signature = ns.PlanSignature(dungeon, Skips(dungeon))
-    if not force and Guide.plan and Guide.plan.dungeon == dungeon and signature == lastSignature then
-        return -- nothing that matters changed
-    end
-    lastSignature = signature
-    local plan = ns.BuildPlan(dungeon, Skips(dungeon))
+-- A plan is worked out a little a frame (BUDGET milliseconds of it), never
+-- in one go: the journal's way finder, asked for the cost of every leg, can
+-- take seconds over a long plan the first time (the user: "something in this
+-- addon lags my game out to no end randomly"). The plan showing stays up
+-- until the new one is ready.
+-- With a plan already showing there's no hurry: after an answer that took
+-- several frames' share by itself, as many frames are sat out (REST at most),
+-- so it's a dropped frame now and then, not a run of them.
+Guide.BUDGET, Guide.REST = 3, 8
+local announced, lastSignature, flightsSeen
+local job -- the plan being worked out: { co = its coroutine, dungeon = }
+
+function Guide.Planning() return job ~= nil end
+
+local function Apply(plan)
+    local dungeon = plan.dungeon
+    if Guide.Active() ~= dungeon then return end -- (turned off, or another dungeon, meanwhile)
     Guide.plan = plan
     local current = plan.tasks[1]
     if Guide.focusKey then
@@ -341,9 +355,71 @@ local function RefreshNow(force)
     if ns.UI then ns.UI.Update() end
 end
 
+-- One frame's share of the plan being worked out.
+local function StepJob()
+    local j = job
+    if not j then return end
+    if j.rest and j.rest > 0 then
+        j.rest = j.rest - 1
+        return
+    end
+    local clock = _G.debugprofilestop
+    local began = type(clock) == "function" and clock() or nil
+    ns.planDeadline = began and (began + Guide.BUDGET) or nil
+    local ok, plan = coroutine.resume(j.co)
+    ns.planDeadline = nil
+    if job ~= j then return end
+    if ok and coroutine.status(j.co) ~= "dead" then -- more next frame
+        local took = began and (clock() - began) or 0
+        if Guide.plan and took > Guide.BUDGET * 2 then
+            j.rest = math.min(Guide.REST, math.floor(took / Guide.BUDGET))
+        end
+        return
+    end
+    job = nil
+    if not ok then error(plan, 0) end
+    if type(plan) == "table" then Apply(plan) end
+end
+Guide.StepJob = StepJob
+
+local function RefreshNow(force)
+    local dungeon = Guide.Active()
+    local FDJ = ns.FDJ()
+    if not dungeon or not (FDJ and FDJ.DB and FDJ.DB[dungeon]) then
+        job = nil
+        Guide.plan, Guide.current = nil, nil
+        ClearArrows()
+        if ns.UI then ns.UI.Update() end
+        return
+    end
+    -- A flight point learned: the costs kept are out of date.
+    local flights = ns.FlightsKnown()
+    if flights ~= flightsSeen then
+        if flightsSeen then
+            ns.ClearCostCache()
+            force = true
+        end
+        flightsSeen = flights
+    end
+    local signature = ns.PlanSignature(dungeon, Skips(dungeon))
+    if not force and signature == lastSignature
+        and ((job and job.dungeon == dungeon) or (Guide.plan and Guide.plan.dungeon == dungeon)) then
+        return -- nothing that matters changed
+    end
+    lastSignature = signature
+    local skips = Skips(dungeon)
+    -- The step the arrow is on stays the step to do until it's done (or
+    -- another is clicked): the plan carries on from it, never re-picked from
+    -- where the character has wandered to.
+    local stay = not Guide.focusKey and Guide.plan and Guide.plan.dungeon == dungeon and Guide.current
+    local first = stay and stay.key or nil
+    job = { dungeon = dungeon, co = coroutine.create(function() return ns.BuildPlan(dungeon, skips, first) end) }
+    StepJob() -- the first share now: a plan with nothing new to ask about is ready at once
+    if job and not Guide.plan and ns.UI then ns.UI.Update() end -- ("Working out the quickest order...")
+end
+
 local pending, pendingForce
--- now: at once. force: plan again even if no quest changed (a new zone: the
--- quickest order from here may be another).
+-- now: at once. force: plan again even if no quest changed.
 function Guide.Refresh(now, force)
     if now then
         pending, pendingForce = nil, nil
@@ -376,7 +452,7 @@ function Guide.Start(dungeon)
     announced = nil
     if FDJ.ResetWaypointDone then ns.Try(FDJ.ResetWaypointDone, ns.SOURCE) end -- the journal arrow right-clicked away before
     ClearArrows()
-    ns.ClearCostCache()
+    Guide.plan, Guide.current = nil, nil -- afresh: the nearest step from here first
     Guide.Refresh(true)
     if ns.UI then ns.UI.ShowWindow() ns.UI.UpdateJournalButton() end
 end
@@ -387,6 +463,7 @@ function Guide.Stop()
     arrowWanted, Guide.inArea = nil, false
     char.windowShown = nil
     Guide.plan, Guide.current, Guide.focusKey = nil, nil, nil
+    job = nil
     ClearArrows()
     if ns.UI then ns.UI.HideWindow() ns.UI.UpdateJournalButton() ns.UI.UpdateMinimapIcon() end
 end
@@ -425,7 +502,7 @@ function Guide.ArrowStatus()
     end
     if type(FDJ.WaypointArrowTarget) ~= "function" then return nil end -- can't tell
     local _, source = ns.Try(FDJ.WaypointArrowTarget)
-    if source == ns.SOURCE and aimFrom then
+    if source == ns.SOURCE and aimAt then
         return "The arrow leads straight there by a point a little ahead that moves on as you walk, so its yards count only to that point."
     end
     if source == ns.SOURCE or source == "corpse" then return nil end
@@ -441,25 +518,18 @@ function Guide.ArrowStatus()
     return "The journal's arrow isn't showing. Click the step to try again."
 end
 
-function Guide.ToggleSkip(questID)
-    local dungeon = Guide.Active()
-    if not (dungeon and questID) then return end
-    local skip = Skips(dungeon)
-    skip[questID] = not skip[questID] or nil
-    Guide.Refresh(true)
-end
-
 ------------------------------------------------------------------ events
 
 local events = CreateFrame("Frame")
 Guide.eventFrame = events
 for _, event in ipairs({ "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "QUEST_ACCEPTED", "QUEST_TURNED_IN", "QUEST_REMOVED",
-    "QUEST_LOG_UPDATE", "BAG_UPDATE_DELAYED", "PLAYER_LEVEL_UP", "ZONE_CHANGED_NEW_AREA",
+    "QUEST_LOG_UPDATE", "BAG_UPDATE_DELAYED", "PLAYER_LEVEL_UP", "TAXIMAP_CLOSED",
     "PLAYER_DEAD", "PLAYER_ALIVE", "PLAYER_UNGHOST" }) do
     pcall(events.RegisterEvent, events, event)
 end
 local wait = 1
 events:SetScript("OnUpdate", function(_, elapsed)
+    if job then StepJob() end -- a plan being worked out: this frame's share
     wait = wait - (elapsed or 0)
     if wait > 0 then return end
     wait = 1
@@ -489,8 +559,14 @@ events:SetScript("OnEvent", function(_, event)
         Guide.CheckArrow() -- dead: TomTom's corpse arrow leads; alive: the guide's is back
         return
     end
-    if event == "ZONE_CHANGED_NEW_AREA" then ns.ClearCostCache() end
-    Guide.Refresh(false, event == "ZONE_CHANGED_NEW_AREA")
+    -- (A new zone plans nothing: the step the arrow is on stays, and the
+    -- order after it doesn't depend on where the character is.)
+    if event == "TAXIMAP_CLOSED" then
+        -- a flight master seen: a moment for the journal to note what's known now
+        if C_Timer and C_Timer.After then C_Timer.After(1, function() Guide.Refresh() end) end
+        return
+    end
+    Guide.Refresh(false)
     if event == "QUEST_TURNED_IN" and C_Timer and C_Timer.After then
         -- the game marks a quest done a moment after the hand-in
         C_Timer.After(1.5, function() Guide.Refresh() end)

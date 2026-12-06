@@ -81,7 +81,12 @@ local function ItemDropDungeon(item, dungeon)
     local FDJ = ns.FDJ() or {}
     local db = type(FDJ.DB) == "table" and FDJ.DB or {}
     local source = Lower(item[4])
-    if source:find("outside", 1, true) or source:find("near ", 1, true) or source:find("entrance", 1, true) then
+    -- "outside", "near", "the entrance": not the dungeon, unless it also drops
+    -- inside ("the troggs and Shadowforge dwarves outside Uldaman (and from troggs
+    -- inside)"): then it's looted in the run, not farmed before it (the user, of
+    -- the Shattered Necklace, a rare drop: "unrealistic to put before dungeon")
+    if (source:find("outside", 1, true) or source:find("near ", 1, true) or source:find("entrance", 1, true))
+        and not source:find("inside", 1, true) then
         source = ""
     end
     if dungeon and DropsIn(id, source, dungeon, db[dungeon]) then return dungeon end
@@ -225,6 +230,21 @@ local function ObjectiveSpot(questID, details)
 end
 ns.ObjectiveSpot = ObjectiveSpot
 
+-- What a "Do:" step says: the journal's own words for its spot when it has
+-- them ("Magregan Deepshadow, Badlands · He carries Hammertoe's Amulet: a
+-- level 38 elite, bring a group"), else the quest's objective. The objective
+-- alone can mislead: Amulet of Secrets says "return it to him in Uldaman",
+-- and the user took it for a step inside the dungeon; Magregan is in the
+-- outer caves.
+local function ObjectiveWords(det, spot)
+    if spot and spot == det.objectiveMap and type(spot.detail) == "string" and spot.detail ~= "" then
+        local label = type(spot.label) == "string" and spot.label:gsub(" — ", ", ") or nil
+        return (label and label ~= "" and (label .. " · ") or "") .. spot.detail
+    end
+    return det.objective
+end
+ns.ObjectiveWords = ObjectiveWords
+
 -- QuestieDB knowing where it's done settles it ("Bring 8 Gnoll Paws to..."
 -- is collecting first, whatever the verb).
 local function NeedsObjectiveStep(details, questID)
@@ -293,10 +313,14 @@ end
 
 ------------------------------------------------------------------ building
 
--- What comes first, before distance counts at all: every quest chain step
--- (the prerequisites), then the dungeon's quests picked up out in the world
--- (and finished ones handed in), then the dungeon itself.
-ns.TIER_CHAIN, ns.TIER_OUTSIDE, ns.TIER_DUNGEON = 1, 2, 3
+-- What comes first, before distance counts at all: everything out in the
+-- world (chain steps, the dungeon's quests picked up, finished ones handed
+-- in), then the dungeon itself. Chain steps and the dungeon's own quests are
+-- one lot, done in whatever order is quickest (the user: "i don't like how it
+-- seperates "quest chains" and "out in the open world". just go in the
+-- order that makes the most optimal sense"); a step still waits for the
+-- steps before it in its own chain (t.after).
+ns.TIER_OUTSIDE, ns.TIER_DUNGEON = 1, 2
 
 local function NewTask(kind, questID, name, fields)
     local t = fields or {}
@@ -315,7 +339,7 @@ end
 -- what to do inside for it ({ title, detail, itemID }); after = nil when it
 -- waits on something else (a level, an item from another dungeon).
 local function StepTasks(step, others, add, level, nextQ, dungeon)
-    local function addChain(t) t.tier = ns.TIER_CHAIN return add(t) end
+    local function addChain(t) t.chain = true return add(t) end -- (a prerequisite: told apart, never ordered apart)
     local det = Details(step.id)
     local name = step.name or det.name or ("Quest " .. tostring(step.id))
     local faction = ns.PlayerFaction()
@@ -386,8 +410,9 @@ local function StepTasks(step, others, add, level, nextQ, dungeon)
                 { title = "Do inside: " .. name, detail = det.objective }
         end
         if NeedsObjectiveStep(det, step.id) then
-            addChain(NewTask("objective", step.id, name, { spot = ObjectiveSpot(step.id, det),
-                title = "Do: " .. name, detail = det.objective }))
+            local spot = ObjectiveSpot(step.id, det)
+            addChain(NewTask("objective", step.id, name, { spot = spot,
+                title = "Do: " .. name, detail = ObjectiveWords(det, spot) }))
         end
     end
     -- handed in inside ("The Sparklematic 5200, inside Gnomeregan")
@@ -451,13 +476,19 @@ end
 
 ------------------------------------------------------------------ ordering
 
--- By tier first (chains, then quests out in the world, then the dungeon);
--- within a tier, nearest next: from where the character stands, always the
+-- By tier first (everything out in the world, then the dungeon); within a
+-- tier, nearest next: from where the character stands, always the
 -- closest task whose steps before it are done. A task with no map spot that
 -- carries on the one just placed (loot the item, then use it) comes right
 -- after it.
-ns.costCache = {}
-function ns.ClearCostCache() ns.costCache = {} end
+-- Place to place costs are kept for the session: they don't change with
+-- where the character is, only with the flight points known (Guide.lua
+-- clears them then).
+ns.costCache, ns.costCount, ns.COST_KEEP = {}, 0, 6000
+function ns.ClearCostCache()
+    ns.costCache, ns.costCount = {}, 0
+    ns.ClearFromHere()
+end
 
 -- Pick-ups and hand-ins: steps done by talking to someone.
 local TALK = { pickup = true, turnin = true }
@@ -485,20 +516,197 @@ local function SameNpc(a, b)
 end
 ns.SameNpc = SameNpc
 
-local function Order(tasks)
-    local placed, out = {}, {}
-    local pos, lastKey
-    local fromPlayer = {} -- from where the character stands: this time only
-    local function Cost(to)
-        local toKey = to.mapID .. ":" .. to.x .. ":" .. to.y
-        if not pos then
-            if fromPlayer[toKey] == nil then fromPlayer[toKey] = ns.Cost(nil, to) or ns.FAR end
-            return fromPlayer[toKey]
+-- Nearest-next can't look ahead. From Hammertoe Grez, in the north of the
+-- Badlands, Ghak Healtouch in Thelsamar (672 yards) and Prospector Ryedol in
+-- the middle of the Badlands (664) are as near as each other, and the plan
+-- went up to Loch Modan, back down to Ryedol, then up past Loch Modan again
+-- to Ironforge (the user: "i dont understand this pathing"). So the order is
+-- then improved, stop by stop (a stop: the steps one after another at one
+-- place): a run of stops turned round, or one to three stops moved elsewhere,
+-- whenever that makes the whole way shorter and every step still comes after
+-- the ones before it in its chain. A change is proposed by a straight-line
+-- guess (asks nothing) and made only when the journal's own costs agree; at
+-- most ns.IMPROVE_CHECKS such checks a plan, each a few questions at most.
+-- The first stop stays put when it's the step the arrow is on; the dungeon
+-- itself stays last.
+ns.IMPROVE_CHECKS, ns.IMPROVE_GUESS, ns.IMPROVE_GAIN, ns.IMPROVE_TURN = 40, 30, 15, 6
+function ns.ImproveOrder(list, keepFirst, keys, edge)
+    local stops = {}
+    for _, t in ipairs(list) do
+        local last = stops[#stops]
+        if last and not t.spot then
+            last.tasks[#last.tasks + 1] = t -- (no place: goes with the step before it)
+        elseif last and not last.at then
+            last.tasks[#last.tasks + 1], last.at = t, t
+        elseif last and keys[t] == keys[last.at] then
+            last.tasks[#last.tasks + 1] = t
+        else
+            stops[#stops + 1] = { tasks = { t }, at = t.spot and t or nil }
         end
-        -- place to place: kept between plans (cleared on a new zone, new flight paths)
-        local key = pos.mapID .. ":" .. pos.x .. ":" .. pos.y .. ">" .. toKey
-        if ns.costCache[key] == nil then ns.costCache[key] = ns.Cost(pos, to) or ns.FAR end
-        return ns.costCache[key]
+    end
+    local n = #stops
+    local lo, hi = keepFirst and 2 or 1, n
+    for i = 1, n do
+        local s = stops[i]
+        if not s.at then return list end
+        for _, t in ipairs(s.tasks) do
+            if (t.tier or ns.TIER_OUTSIDE) ~= ns.TIER_OUTSIDE then s.fixed = true end
+        end
+        if s.fixed and i - 1 < hi and i >= lo then hi = i - 1 end
+    end
+    if hi - lo < 1 then return list end
+
+    local where = {} -- task key -> stop number
+    local function Index()
+        for i, s in ipairs(stops) do
+            for _, t in ipairs(s.tasks) do where[t.key] = i end
+        end
+    end
+    Index()
+    -- does stop q need a step of a stop in [a..b] done first?
+    local function Needs(q, a, b)
+        for _, t in ipairs(stops[q].tasks) do
+            for _, k in ipairs(t.after) do
+                local i = where[k]
+                if i and i >= a and i <= b and i ~= q then return true end
+            end
+        end
+        return false
+    end
+    -- an edge between stops (i = 0: from where the character stands; j past
+    -- the end: nowhere, 0)
+    local function From(i) return i >= 1 and stops[i].at or nil end
+    local function E(f, i, j)
+        if j > n or j < 1 then return 0 end
+        if i < 1 and keepFirst then return 0 end -- (the first stop is fixed: what leads to it never changes)
+        return f(From(i), stops[j].at)
+    end
+    local function G(i, j) return E(edge.guess, i, j) end
+    local function R(i, j) return E(edge.ask, i, j) end
+
+    -- A change: the new order of stop numbers for [a..b].
+    local checks = 0
+    local function Try(a, b, order, guess)
+        if not guess or guess >= -ns.IMPROVE_GUESS or checks >= ns.IMPROVE_CHECKS then return false end
+        checks = checks + 1
+        local old, new = 0, 0
+        for i = a - 1, b do old = old + R(i, i + 1) end
+        local prev = a - 1
+        for _, k in ipairs(order) do
+            new = new + R(prev, k)
+            prev = k
+        end
+        new = new + R(prev, b + 1)
+        if new - old >= -ns.IMPROVE_GAIN then return false end
+        local moved = {}
+        for x, k in ipairs(order) do moved[x] = stops[k] end
+        for x = a, b do stops[x] = moved[x - a + 1] end
+        Index()
+        return true
+    end
+
+    local function Pass()
+        for i = lo, hi - 1 do
+            ns.Breathe()
+            -- turn [i..j] round
+            for j = i + 1, math.min(hi, i + ns.IMPROVE_TURN - 1) do
+                if Needs(j, i, j - 1) then break end
+                local guess
+                local g1, g2, g3, g4 = G(i - 1, j), G(i, j + 1), G(i - 1, i), G(j, j + 1)
+                if g1 and g2 and g3 and g4 then guess = g1 + g2 - g3 - g4 end
+                local order = {}
+                for k = j, i, -1 do order[#order + 1] = k end
+                if Try(i, j, order, guess) then return true end
+            end
+            -- move [i..e] (one to three stops) to between p and p + 1
+            for e = i, math.min(hi, i + 2) do
+                local gOut1, gOut2, gIn = G(i - 1, i), G(e, e + 1), G(i - 1, e + 1)
+                for p = lo - 1, hi do
+                    if p < i - 1 or p > e then
+                        local ok
+                        if p < i then
+                            ok = true
+                            for q = i, e do if Needs(q, p + 1, i - 1) then ok = false break end end
+                        else
+                            ok = true
+                            for q = e + 1, p do if Needs(q, i, e) then ok = false break end end
+                        end
+                        if ok then
+                            local g1, g2, g3 = G(p, i), G(e, p + 1), G(p, p + 1)
+                            local guess
+                            if gOut1 and gOut2 and gIn and g1 and g2 and g3 then
+                                guess = gIn - gOut1 - gOut2 + g1 + g2 - g3
+                            end
+                            local a, b, order = math.min(i, p + 1), math.max(e, p), {}
+                            if p < i then
+                                for k = i, e do order[#order + 1] = k end
+                                for k = p + 1, i - 1 do order[#order + 1] = k end
+                            else
+                                for k = e + 1, p do order[#order + 1] = k end
+                                for k = i, e do order[#order + 1] = k end
+                            end
+                            if Try(a, b, order, guess) then return true end
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end
+    while checks < ns.IMPROVE_CHECKS and Pass() do end
+
+    local out = {}
+    for _, s in ipairs(stops) do
+        for _, t in ipairs(s.tasks) do out[#out + 1] = t end
+    end
+    return out
+end
+
+-- first: the key of the step to put first, when it's ready (the step the
+-- guide is on: it stays the step to do).
+local function Order(tasks, first)
+    local placed, out = {}, {}
+    local pos, posKey, posWorld, lastKey
+    local keys = {}
+    for _, t in ipairs(tasks) do
+        if t.spot then keys[t] = t.spot.mapID .. ":" .. t.spot.x .. ":" .. t.spot.y end
+    end
+    -- from where the character stands (kept while they stay there)
+    local fromHere, hereWorld, hearth = ns.FromHere()
+    -- From one task's place to another's (a = nil: from where the character
+    -- stands). Known: kept from before (place to place, between plans).
+    local function EdgeKnown(a, b)
+        if a and keys[a] == keys[b] then return 0 end
+        if not a then return fromHere[keys[b]] end
+        return ns.costCache[keys[a] .. ">" .. keys[b]]
+    end
+    -- Asked of the journal's way finder: dear, so the frame is given back after it.
+    local function EdgeAsk(a, b)
+        local cost = EdgeKnown(a, b)
+        if cost ~= nil then return cost end
+        cost = ns.Cost(a and a.spot, b.spot) or ns.FAR
+        if not a then
+            fromHere[keys[b]] = cost
+        else
+            if ns.costCount >= ns.COST_KEEP then ns.costCache, ns.costCount = {}, 0 end
+            ns.costCache[keys[a] .. ">" .. keys[b]], ns.costCount = cost, ns.costCount + 1
+        end
+        ns.Breathe()
+        return cost
+    end
+    -- A guess from the straight line, asking nothing (nil: can't tell).
+    local function EdgeGuess(a, b)
+        if a and keys[a] == keys[b] then return 0 end
+        return ns.CostGuess(a and ns.WorldOf(a.spot) or hereWorld, b.spot)
+    end
+    local posTask
+    local function Known(t) return EdgeKnown(posTask, t) end
+    local function Cost(t) return EdgeAsk(posTask, t) end
+    -- What the cost is at least, without asking (0: can't tell). From where
+    -- the character stands with the hearthstone ready, nothing is known.
+    local function Floor(t)
+        if not pos then return hearth and 0 or ns.CostFloor(hereWorld, t.spot) end
+        return ns.CostFloor(posWorld, t.spot)
     end
     local function Ready(t)
         for _, k in ipairs(t.after) do
@@ -508,13 +716,18 @@ local function Order(tasks)
     end
     local last
     for _ = 1, #tasks do
-        local best, bestTier, bestCost
+        local best, bestCost
         -- Whatever else is to do at the person just talked to, now, before
         -- any tier: hand in one chain step, take the next (or the dungeon's
         -- own quest) there and then, never on a second trip. Then anyone a
         -- few steps away (the same town), nearest first.
         local here = last and last.spot
-        for _, t in ipairs(tasks) do
+        if first and #out == 0 then
+            for _, t in ipairs(tasks) do
+                if t.key == first and Ready(t) then best = t break end
+            end
+        end
+        for _, t in ipairs(best and {} or tasks) do
             if not placed[t.key] and Ready(t) and TALK[t.kind] then
                 local near
                 if SameNpc(t, last) then
@@ -524,31 +737,58 @@ local function Order(tasks)
                     local d = math.sqrt(dx * dx + dy * dy)
                     if d <= ns.NEARBY then near = d end
                 end
-                if near and (not best or near < bestCost) then best, bestTier, bestCost = t, t.tier or ns.TIER_OUTSIDE, near end
+                if near and (not best or near < bestCost) then best, bestCost = t, near end
             end
         end
-        for _, t in ipairs(best and {} or tasks) do
-            if not placed[t.key] and Ready(t) then
-                local cost
-                if t.spot then
-                    cost = Cost(t.spot)
-                elseif lastKey and t.after[#t.after] == lastKey then
-                    cost = -1
-                else
-                    cost = ns.FAR * 5
+        if not best then
+            -- The tier that comes next, and every step ready in it. Only
+            -- those are weighed: a later tier never goes first.
+            local tier, ready = nil, {}
+            for _, t in ipairs(tasks) do
+                if not placed[t.key] and Ready(t) then
+                    local mine = t.tier or ns.TIER_OUTSIDE
+                    if not tier or mine < tier then tier, ready = mine, {} end
+                    if mine == tier then ready[#ready + 1] = t end
                 end
-                local tier = t.tier or ns.TIER_OUTSIDE
-                if not best or tier < bestTier or (tier == bestTier and cost < bestCost) then
-                    best, bestTier, bestCost = t, tier, cost
+            end
+            if #ready == 1 then
+                best = ready[1] -- nothing to weigh it against
+            elseif #ready > 1 then
+                -- The nearest; at the same cost, the first. Those whose cost
+                -- is known, or can't be under some figure, in that order: once
+                -- one is found that the rest can't beat, the rest aren't asked.
+                local list = {}
+                for i, t in ipairs(ready) do
+                    local e = { task = t, i = i }
+                    if not t.spot then
+                        e.cost = (lastKey and t.after[#t.after] == lastKey) and -1 or ns.FAR * 5
+                    else
+                        e.cost = Known(t)
+                    end
+                    e.low = e.cost or Floor(t)
+                    list[i] = e
                 end
+                table.sort(list, function(a, b)
+                    if a.low ~= b.low then return a.low < b.low end
+                    return a.i < b.i
+                end)
+                local pick
+                for _, e in ipairs(list) do
+                    if pick and e.low > pick.cost then break end
+                    if not e.cost then e.cost = Cost(e.task) end
+                    if not pick or e.cost < pick.cost or (e.cost == pick.cost and e.i < pick.i) then pick = e end
+                end
+                best = pick.task
             end
         end
         if not best then break end
         placed[best.key] = true
         out[#out + 1] = best
         lastKey, last = best.key, best
-        if best.spot then pos = best.spot end
+        if best.spot then pos, posKey, posWorld, posTask = best.spot, keys[best], ns.WorldOf(best.spot), best end
     end
+    out = ns.ImproveOrder(out, first ~= nil and out[1] ~= nil and out[1].key == first, keys,
+        { known = EdgeKnown, ask = EdgeAsk, guess = EdgeGuess })
     for _, t in ipairs(tasks) do -- a loop in the data: never lose a task
         if not placed[t.key] then out[#out + 1] = t end
     end
@@ -638,8 +878,9 @@ function ns.PlanSignature(dungeon, skip)
     return table.concat(parts, ",")
 end
 
--- skip: { [questID] = true } quests the user left out.
-function ns.BuildPlan(dungeon, skip)
+-- skip: { [questID] = true } quests the user left out. first: the key of the
+-- step to start with, if it's still there to do (else the nearest).
+function ns.BuildPlan(dungeon, skip, first)
     local FDJ = ns.FDJ() or {}
     local data = FDJ.DB and FDJ.DB[dungeon]
     local plan = { dungeon = dungeon, tasks = {}, inside = {}, after = {}, later = {}, have = {}, ready = {}, skipped = {},
@@ -662,6 +903,7 @@ function ns.BuildPlan(dungeon, skip)
                 have.forQuests[#have.forQuests + 1] = name
                 -- one of the dungeon's quests that is also a step in another's chain: a prerequisite
                 have.tier = math.min(have.tier or ns.TIER_OUTSIDE, t.tier or ns.TIER_OUTSIDE)
+                have.chain = have.chain or t.chain
                 prev = have.key
                 return
             end
@@ -736,6 +978,7 @@ function ns.BuildPlan(dungeon, skip)
                     title = "Pick up: " .. name, detail = q.pickup }))
             end
         end
+        ns.Breathe() -- (a long dungeon's quests, looked up in QuestieDB the first time: not all in one frame)
     end
 
     -- The entrance, after every pick-up, when there is anything to do inside.
@@ -752,6 +995,6 @@ function ns.BuildPlan(dungeon, skip)
         all[#all + 1] = entrance
     end
 
-    plan.tasks = Group(Order(all))
+    plan.tasks = Group(Order(all, first))
     return plan
 end

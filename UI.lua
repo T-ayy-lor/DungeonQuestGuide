@@ -120,8 +120,6 @@ local function RowTooltip(row)
     end
     GameTooltip:AddLine(" ")
     if item.key then GameTooltip:AddLine("Click: point the arrows here", 0.5, 1, 0.5) end
-    local questID = item.mainQuestID or (item.quest and item.quest.id)
-    if questID then GameTooltip:AddLine("Right-click: leave this quest out (or back in)", 0.5, 1, 0.5) end
     GameTooltip:Show()
 end
 
@@ -170,9 +168,7 @@ local function NewRow(parent)
                 if ns.Guide.Active() == item.dungeonInfo.name then UI.ShowWindow("guide")
                 else ns.Guide.Start(item.dungeonInfo.name) end
             end
-        elseif button == "RightButton" then
-            ns.Guide.ToggleSkip(item.mainQuestID or (item.quest and item.quest.id))
-        elseif item.key then
+        elseif button == "LeftButton" and item.key then
             ns.Guide.Focus(item)
         end
     end)
@@ -221,6 +217,64 @@ local function Bar(parent)
     return back
 end
 
+------------------------------------------------------------------ the journal's arrow, on top of the window
+
+-- While the window is up and the journal's arrow is on the guide's step, the
+-- arrow sits on top of the window and moves with it (the user: "anchor arrow
+-- to top of DQG ui"). The journal places its arrow only when it makes it and
+-- when it's dragged, so an anchor set here stays. Its words hang under its
+-- frame (FDJ.ArrowStackBottom): it's lifted by as much as they've ever hung
+-- since it was docked, so it moves up for a longer text and never bobs back
+-- down. Undocked (window closed, guide off, unticked, another arrow in the
+-- journal) it goes back where the journal keeps it.
+local DOCK_GAP = 4
+local docked, dockDrop = false, 0
+
+local function Undock()
+    if not docked then return end
+    docked, dockDrop = false, 0
+    local arrow = _G.ForeverDungeonJournalArrow
+    if not (arrow and arrow.ClearAllPoints) then return end
+    local db = _G.ForeverDungeonJournalDB
+    local point = type(db) == "table" and type(db.arrow) == "table" and db.arrow.point
+    arrow:ClearAllPoints()
+    if type(point) == "table" and type(point[1]) == "string" and tonumber(point[3]) and tonumber(point[4]) then
+        arrow:SetPoint(point[1], UIParent, point[2] or point[1], tonumber(point[3]), tonumber(point[4]))
+    else
+        arrow:SetPoint("TOP", UIParent, "TOP", 0, -150) -- (the journal's own first place)
+    end
+end
+
+function UI.DockArrow()
+    local arrow = _G.ForeverDungeonJournalArrow
+    local FDJ = ns.FDJ()
+    local db = ns.DB()
+    local want = arrow and arrow.SetPoint and window and window:IsShown() and db.dockArrow and db.journalArrow
+        and ns.Guide.Active() and FDJ and FDJ.WaypointArrowTarget
+    if want then
+        local _, source = ns.Try(FDJ.WaypointArrowTarget)
+        want = source == ns.SOURCE
+    end
+    if not want then return Undock() end
+    if arrow.fdjDragging then return end -- (being dragged: back on top once let go)
+    local drop = 0
+    local low = ns.Try(FDJ.ArrowStackBottom)
+    local bottom = tonumber(ns.Try(arrow.GetBottom, arrow))
+    if tonumber(low) and bottom then drop = math.max(0, math.ceil(bottom - low)) end
+    local _, anchoredTo = ns.Try(arrow.GetPoint, arrow, 1)
+    if docked and anchoredTo == window and drop <= dockDrop then return end -- as it should be
+    docked, dockDrop = true, math.max(dockDrop, drop)
+    arrow:ClearAllPoints()
+    arrow:SetPoint("BOTTOM", window, "TOP", 0, dockDrop + DOCK_GAP)
+end
+UI.ArrowDocked = function() return docked, dockDrop end
+
+-- The window closed (its X, the minimap button, /dqg, the guide turned off):
+-- the guide's arrow stays, back in the journal's own place.
+local function Closed()
+    UI.DockArrow()
+end
+
 ------------------------------------------------------------------ the window
 
 local function SavePlace(frame)
@@ -251,10 +305,19 @@ local function Build()
         SavePlace(self)
     end)
     -- Closing the window keeps the guide (and its arrows) going.
-    frame:SetScript("OnHide", function() if not frame.byCode then ns.CharDB().windowShown = nil end end)
+    frame:SetScript("OnHide", function()
+        if not frame.byCode then ns.CharDB().windowShown = nil end
+        Closed()
+    end)
     -- The journal's arrow can go (right-clicked, arrived) without the guide
     -- hearing of it: look once a second whether the note about it changed.
+    -- Four times a second: the journal's arrow kept on top of the window.
     frame:SetScript("OnUpdate", function(self, elapsed)
+        self.dockWait = (self.dockWait or 0) - (elapsed or 0)
+        if self.dockWait <= 0 then
+            self.dockWait = 0.25
+            UI.DockArrow()
+        end
         self.noteWait = (self.noteWait or 1) - (elapsed or 0)
         if self.noteWait > 0 then return end
         self.noteWait = 1
@@ -311,6 +374,7 @@ local function Build()
         c:SetScript("OnClick", function(self)
             ns.DB()[key] = self:GetChecked() and true or false
             ns.Guide.Repoint()
+            UI.DockArrow()
         end)
         c:SetScript("OnEnter", function(self)
             GameTooltip:SetOwner(self, "ANCHOR_TOP")
@@ -327,6 +391,8 @@ local function Build()
         "The Dungeon Journal's arrow leads to the step you're on, with its flight, boat and hearthstone advice.")
     frame.tomtomCheck = Check("TomTom", 122, "tomtom",
         "A TomTom waypoint on the map and minimap for the step you're on. It moves on with you. TomTom's own arrow is used only when the journal arrow is off.", ns.HasTomTom)
+    frame.dockCheck = Check("Arrow on top", 192, "dockArrow",
+        "The Journal's arrow sits on top of this window and moves with it while the window is open. Unticked (or with the window closed), it stays where you dragged it.")
 
     local stop = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     stop:SetSize(90, 22)
@@ -398,13 +464,17 @@ function UI.HideWindow()
     window.byCode = true
     window:Hide()
     window.byCode = nil
+    Closed()
 end
 
 function UI.GetWindow() return window end
+function UI.IsOpen() return (window and window:IsShown()) and true or false end
 
 function UI.ToggleWindow()
     if window and window:IsShown() then
         window:Hide()
+        ns.CharDB().windowShown = nil
+        Closed()
     else
         UI.ShowWindow()
     end
@@ -415,6 +485,7 @@ end
 function UI.Update()
     UI.UpdateJournalButton()
     UI.UpdateMinimapIcon()
+    UI.DockArrow()
     if not (window and window:IsShown()) then return end
     local guide = ns.Guide
     local plan = guide.plan
@@ -422,7 +493,9 @@ function UI.Update()
     local FDJ = ns.FDJ() or {}
     local data = dungeon and FDJ.DB and FDJ.DB[dungeon]
 
-    if UI.view == "guide" and not (dungeon and plan) then UI.view = "list" end
+    -- a first plan still being worked out: the guide, with a word about it
+    local working = dungeon and not plan and guide.Planning and guide.Planning()
+    if UI.view == "guide" and not (dungeon and (plan or working)) then UI.view = "list" end
     local listing = UI.view == "list"
 
     if window.SetTitle then window:SetTitle("Dungeon Quest Guide") end
@@ -440,6 +513,7 @@ function UI.Update()
     window.journalCheck:SetChecked(ns.DB().journalArrow and true or false)
     window.tomtomCheck:SetChecked(ns.DB().tomtom and true or false)
     window.tomtomCheck:SetEnabled(ns.HasTomTom())
+    window.dockCheck:SetChecked(ns.DB().dockArrow and true or false)
 
     for _, row in ipairs(window.rows) do row:Hide() row.item = nil end
     for _, h in ipairs(window.headings) do h:Hide() end
@@ -555,6 +629,17 @@ function UI.Update()
         return
     end
 
+    if not plan then
+        window.bar:Hide()
+        window.summary:ClearAllPoints()
+        window.summary:SetPoint("TOPLEFT", HEADER_LEFT + 6, -58)
+        window.summary:SetPoint("RIGHT", window, "RIGHT", -HEADER_RIGHT, 0)
+        window.summary:SetText(GREY .. "Working out the quickest order...|r")
+        window.arrowNote = ns.Guide.ArrowStatus()
+        window.content:SetHeight(10)
+        return
+    end
+
     -- How far along: a bar and the count beside it.
     local togo = plan.total - plan.doneCount - #plan.skipped
     local counted = plan.total - #plan.skipped
@@ -580,7 +665,7 @@ function UI.Update()
     local function Num() n = n + 1 return tostring(n) end
     local function Tasks()
         if #plan.tasks == 0 then return end
-        local TIER_HEADINGS = { "Quest chains first", "Then the dungeon quests out in the world", "Then the dungeon" }
+        local TIER_HEADINGS = { "Before the dungeon, nearest first", "Then the dungeon" }
         local lastTier
         if inside then Heading("When you're out again") end
         for _, task in ipairs(plan.tasks) do
@@ -626,12 +711,6 @@ function UI.Update()
         Heading("Not yet")
         for _, entry in ipairs(plan.later) do
             Step(entry, nil, GREY .. entry.name .. "|r", RED .. entry.why .. "|r", ns.ICONS.pickup)
-        end
-    end
-    if #plan.skipped > 0 then
-        Heading("Left out (right-click to put back)")
-        for _, entry in ipairs(plan.skipped) do
-            Step(entry, nil, GREY .. entry.name .. "|r", GREY .. (entry.quest.pickup or "") .. "|r", ns.ICONS.pickup)
         end
     end
     if y == 0 then
@@ -776,7 +855,7 @@ local function MinimapTooltip(tip)
     else
         tip:AddLine("Off", 0.6, 0.6, 0.6)
     end
-    tip:AddLine("Click: show or hide the dungeon list and the guide.", 0.8, 0.8, 0.8, true)
+    tip:AddLine("Click: show or hide the window (the arrow stays).", 0.8, 0.8, 0.8, true)
     if dungeon then
         tip:AddLine("Right-click: turn it off (the arrow and the window go away).", 0.8, 0.8, 0.8, true)
     elseif last then

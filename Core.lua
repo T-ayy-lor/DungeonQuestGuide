@@ -599,6 +599,12 @@ ns.FAR = FAR
 -- Yards from one spot to another (from = nil: from the character). The
 -- journal's way finder first (flight paths, boats, the hearthstone), else
 -- the straight line, else "far".
+-- The journal's way finder is dear: a far place is a search over every boat
+-- and zeppelin, each leg weighing flights and counting zone borders
+-- (thousands of map lookups for one answer). A plan that asked it for every
+-- pair of steps, again at every zone border, froze the game for seconds. So
+-- it's asked as little as can be (ns.CostFloor), its answers are kept
+-- (Plan.lua), and the asking is spread over frames (ns.Breathe).
 function ns.Cost(from, to)
     local FDJ = ns.FDJ()
     if FDJ and FDJ.WayCost then
@@ -619,4 +625,124 @@ function ns.Cost(from, to)
         return math.sqrt(dx * dx + dy * dy)
     end
     return FAR
+end
+
+-- Where a spot is in the world, { continent, x, y } (spot = nil: where the
+-- character stands, never kept); nil when it can't be told.
+local worlds, worldCount = {}, 0
+function ns.WorldOf(spot)
+    if not spot then
+        local me = ns.PlayerSpot()
+        if not me then return nil end
+        local c, x, y = WorldPos(me)
+        return (c and x and y) and { c, x, y } or nil
+    end
+    local key = spot.mapID .. ":" .. spot.x .. ":" .. spot.y
+    local w = worlds[key]
+    if not w then
+        local c, x, y = WorldPos(spot)
+        if not (c and x and y) then return nil end
+        w = { c, x, y }
+        if worldCount >= 5000 then worlds, worldCount = {}, 0 end
+        worlds[key], worldCount = w, worldCount + 1
+    end
+    return w
+end
+
+function ns.ForgetWorlds() worlds, worldCount = {}, 0 end -- (the tests' stand-in worlds change; the game's doesn't)
+
+-- A figure ns.Cost is never under, from the straight line alone, so a place
+-- whose floor is already over the best cost found needn't be asked about.
+-- By the journal's own rules: under 500 yards the way is the walk; farther,
+-- never quicker than flying the straight line (2.5 times walking pace);
+-- another continent is a boat or zeppelin at least. A little under each, to
+-- be safe. from: ns.WorldOf's answer. 0: nothing to go by, so ask.
+ns.FLY_MIN, ns.FLY_SPEED, ns.RIDE_FLOOR = 500, 2.5, 1000
+function ns.CostFloor(from, to)
+    local FDJ = ns.FDJ()
+    if not (FDJ and FDJ.WayCost) then return 0 end -- (ns.Cost is the straight line then: cheap)
+    local b = from and ns.WorldOf(to)
+    if not b then return 0 end
+    if from[1] ~= b[1] then return ns.RIDE_FLOOR end
+    local dx, dy = from[2] - b[2], from[3] - b[3]
+    local yards = math.sqrt(dx * dx + dy * dy)
+    if yards < ns.FLY_MIN then return yards * 0.8 end
+    return yards / ns.FLY_SPEED * 0.9
+end
+
+-- A guess at ns.Cost from the straight line alone, asking nothing, to
+-- propose a better order (Plan.lua checks it with the journal before using
+-- it): under 500 yards the walk; farther, the walk or a flight, whichever is
+-- less (a flight counted as 2.5 times walking pace plus 400 yards of getting
+-- to and from flight masters); another continent 2,000. nil: can't tell.
+ns.FLY_GUESS, ns.RIDE_GUESS = 400, 2000
+function ns.CostGuess(from, to)
+    local b = from and ns.WorldOf(to)
+    if not b then return nil end
+    if from[1] ~= b[1] then return ns.RIDE_GUESS end
+    local dx, dy = from[2] - b[2], from[3] - b[3]
+    local yards = math.sqrt(dx * dx + dy * dy)
+    if yards < ns.FLY_MIN then return yards end
+    return math.min(yards, yards / ns.FLY_SPEED + ns.FLY_GUESS)
+end
+
+-- The hearthstone in the bags and off cooldown: from where the character
+-- stands the journal then weighs hearthing first, which no straight line
+-- says anything about.
+ns.HEARTHSTONE = 6948
+function ns.HearthReady()
+    if ns.ItemCount(ns.HEARTHSTONE) < 1 then return false end
+    local cooldown = (C_Container and C_Container.GetItemCooldown) or GetItemCooldown
+    if type(cooldown) ~= "function" then return true end
+    local ok, start, duration, enable = pcall(cooldown, ns.HEARTHSTONE)
+    if not ok then return true end
+    if type(issecretvalue) == "function" and (issecretvalue(start) or issecretvalue(duration) or issecretvalue(enable)) then
+        return true
+    end
+    start, duration = tonumber(start) or 0, tonumber(duration) or 0
+    if enable == 0 or enable == false then return false end
+    if start == 0 or duration <= 1.5 then return true end
+    return start + duration - ((GetTime and GetTime()) or 0) <= 0
+end
+
+-- Costs from where the character stands, kept while they stay within HERE
+-- yards (and for a minute at most): a quest picked up and another handed in
+-- at the same spot plan twice, and ask once. Returns the costs kept (by the
+-- spot's key), where the character is (ns.WorldOf) and whether the
+-- hearthstone is ready.
+ns.HERE, ns.HERE_FOR = 100, 60
+local here = { costs = {} }
+function ns.FromHere()
+    local w = ns.WorldOf(nil)
+    local hearth = ns.HearthReady()
+    local now = GetTime and tonumber(ns.Try(GetTime))
+    local key = w and now and (w[1] .. ":" .. math.floor(w[2] / ns.HERE) .. ":" .. math.floor(w[3] / ns.HERE)
+        .. (hearth and ":h" or "")) or nil
+    if not key or key ~= here.key or now - here.at > ns.HERE_FOR then
+        here = { key = key, at = now, costs = {} }
+    end
+    return here.costs, w, hearth
+end
+function ns.ClearFromHere() here = { costs = {} } end
+
+-- How many flight points the journal has seen this character know: more of
+-- them, and the costs kept are out of date.
+function ns.FlightsKnown()
+    local FDJ = ns.FDJ()
+    local found = FDJ and ns.Try(FDJ.FoundFlightNames)
+    local n = 0
+    if type(found) == "table" then
+        for _ in pairs(found) do n = n + 1 end
+    end
+    return n
+end
+
+-- A plan is worked out a little a frame (Guide.lua): called after each dear
+-- step, this gives the frame back once its share of time is used up. A plan
+-- asked for directly (no share set) never stops here.
+function ns.Breathe()
+    local deadline = ns.planDeadline
+    if deadline and type(debugprofilestop) == "function" and debugprofilestop() >= deadline then
+        coroutine.yield()
+    end
 end
