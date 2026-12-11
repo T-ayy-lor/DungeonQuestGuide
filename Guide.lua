@@ -12,7 +12,8 @@ function ns.DB()
     local db = DungeonQuestGuideDB
     if db.journalArrow == nil then db.journalArrow = true end
     if db.tomtom == nil then db.tomtom = true end
-    if db.dockArrow == nil then db.dockArrow = true end -- the journal's arrow on top of the window
+    if db.autoAccept == nil then db.autoAccept = true end
+    db.dockArrow = nil -- (the arrow on top of the window: gone 2026-12-07, the arrow stays where the journal keeps it)
     return db
 end
 
@@ -209,6 +210,61 @@ local function InArea(task)
     return yards <= (Guide.inArea and Guide.AREA_OUT or Guide.AREA_IN)
 end
 
+-- A left-click on the journal's arrow, while it points for the guide, opens
+-- the guide's window (the user: "i want clicking the arrow to open the dQG
+-- ui"). The journal's own left-click shows the spot on the world map; a map
+-- that click brought up is closed again, so the window is what's seen. The
+-- journal's files are never touched: its button's click is hooked (after its
+-- own handler: a secure button stays secure), once.
+function Guide.OurArrow()
+    local FDJ = ns.FDJ()
+    if not (FDJ and type(FDJ.WaypointArrowTarget) == "function") then return false end
+    local _, source = ns.Try(FDJ.WaypointArrowTarget)
+    return source == ns.SOURCE
+end
+
+function Guide.ArrowClicked(arrow, button, mapWasShown)
+    if button ~= "LeftButton" or not Guide.Active() or not Guide.OurArrow() then return false end
+    if arrow.fdjDragging then return false end
+    local now = GetTime and ns.Try(GetTime) or 0
+    if now - (tonumber(arrow.fdjDragEnd) or -10) <= 0.3 then return false end -- (let go after a drag)
+    if ns.UI then ns.UI.ShowWindow("guide") end
+    local map = _G.WorldMapFrame
+    if map and not mapWasShown then
+        local function Shut()
+            if map:IsShown() and not (InCombatLockdown and InCombatLockdown()) then
+                if HideUIPanel then HideUIPanel(map) else map:Hide() end
+            end
+        end
+        Shut()
+        if C_Timer and C_Timer.After then C_Timer.After(0, Shut) end
+    end
+    return true
+end
+
+function Guide.HookArrow()
+    local arrow = _G.ForeverDungeonJournalArrow
+    if not arrow or arrow.dqgHooked or not arrow.HookScript then return end
+    arrow.dqgHooked = true
+    local mapWasShown
+    local function Before() mapWasShown = _G.WorldMapFrame and _G.WorldMapFrame:IsShown() or false end
+    local function After(self, button) ns.Try(Guide.ArrowClicked, self, button, mapWasShown) end
+    -- the journal's handler is PostClick on its secure button, else OnClick
+    if arrow:GetScript("PostClick") then
+        arrow:HookScript("PreClick", Before)
+        arrow:HookScript("PostClick", After)
+    else
+        arrow:HookScript("OnMouseDown", Before)
+        arrow:HookScript("OnClick", After)
+    end
+    arrow:HookScript("OnEnter", function(self)
+        if Guide.Active() and Guide.OurArrow() and GameTooltip and GameTooltip:GetOwner() == self then
+            GameTooltip:AddLine("Click: open Dungeon Quest Guide", 0.5, 1, 0.5)
+            GameTooltip:Show()
+        end
+    end)
+end
+
 -- Hand the journal the step (or the point ahead on the way to it).
 local function Follow(task)
     local FDJ = ns.FDJ()
@@ -226,7 +282,7 @@ local function Follow(task)
     followed = JournalKey(copy, task.kind)
     aimAt = from and { mapID = spot.mapID, x = aim.x, y = aim.y } or nil
     ns.Try(FDJ.FollowWaypoint, ns.SOURCE, copy, task.questName, task.kind == "turnin", nil,
-        task.kind == "objective" or task.kind == "entrance" or task.kind == "item")
+        task.kind == "objective" or task.kind == "entrance" or task.kind == "item")    Guide.HookArrow() -- (the journal makes its arrow the first time it's needed)
 end
 
 -- Walked on: a point ahead is handed over anew once it's nearly reached or
@@ -518,13 +574,112 @@ function Guide.ArrowStatus()
     return "The journal's arrow isn't showing. Click the step to try again."
 end
 
+------------------------------------------------------------------ taking the guide's quests
+
+-- While a dungeon is guided, its own quests and every step of their chains are
+-- accepted as soon as they're offered (a quest giver's list, the quest window,
+-- an item that starts one). Nothing else a giver offers is touched, and a
+-- quest is never handed in for you. Shift held: nothing is taken. The window's
+-- "Auto accept" box turns it off (DungeonQuestGuideDB.autoAccept).
+
+-- The quests that count: the dungeon's own and every quest in the plan's steps.
+function Guide.Quests()
+    local set = {}
+    local dungeon = Guide.Active()
+    if not dungeon then return set end
+    for _, q in ipairs(ns.DungeonQuests(dungeon)) do
+        if tonumber(q.id) then set[tonumber(q.id)] = true end
+    end
+    local function note(t)
+        if t.kind ~= "entrance" and tonumber(t.questID) then set[tonumber(t.questID)] = true end
+    end
+    local plan = Guide.plan
+    if plan and plan.dungeon == dungeon then
+        for _, t in ipairs(plan.tasks or {}) do
+            note(t)
+            for _, s in ipairs(t.group or {}) do note(s) end
+        end
+    end
+    return set
+end
+
+local function Taking()
+    if not (ns.DB().autoAccept and Guide.Active()) then return false end
+    if IsShiftKeyDown and ns.Try(IsShiftKeyDown) then return false end
+    return true
+end
+
+function Guide.OnGossip()
+    if not (Taking() and C_GossipInfo and C_GossipInfo.GetAvailableQuests) then return end
+    local ours = Guide.Quests()
+    for _, info in ipairs(ns.Try(C_GossipInfo.GetAvailableQuests) or {}) do
+        if type(info) == "table" and ours[tonumber(info.questID) or 0] then
+            ns.Try(C_GossipInfo.SelectAvailableQuest, info.questID)
+            return
+        end
+    end
+end
+
+-- The old quest greeting (quests and no gossip): its list is by index.
+function Guide.OnGreeting()
+    if not Taking() then return end
+    local ours = Guide.Quests()
+    for i = 1, tonumber((ns.Try(GetNumAvailableQuests))) or 0 do
+        local id -- (the 5th value: ns.Try hands back only four)
+        if GetAvailableQuestInfo then
+            local ok, _, _, _, _, questID = pcall(GetAvailableQuestInfo, i)
+            if ok then id = questID end
+        end
+        if ours[tonumber(id) or 0] then
+            ns.Try(SelectAvailableQuest, i)
+            return
+        end
+    end
+end
+
+function Guide.OnDetail()
+    if not Taking() then return end
+    local id = tonumber((ns.Try(GetQuestID)))
+    if id and Guide.Quests()[id] then
+        ns.Try(AcceptQuest)
+    end
+end
+
 ------------------------------------------------------------------ events
 
+-- Someone to talk to where the character stands (as Plan.lua's Order puts
+-- first) who isn't first in the plan already.
+function Guide.TalkNearHere()
+    local plan = Guide.plan
+    local me = ns.PlayerSpot()
+    if not (plan and me) then return false end
+    local inPlan = {}
+    for _, t in ipairs(plan.tasks) do
+        for _, s in ipairs(t.group or { t }) do inPlan[s.key] = true end
+    end
+    for i, t in ipairs(plan.tasks) do
+        for _, s in ipairs(t.group or { t }) do
+            if (s.kind == "pickup" or s.kind == "turnin") and s.spot and s.spot.mapID == me.mapID
+                and (s.tier or ns.TIER_OUTSIDE) == ns.TIER_OUTSIDE then
+                local ready = true
+                for _, k in ipairs(s.after or {}) do
+                    if inPlan[k] then ready = false break end
+                end
+                local yards = ready and ns.Yards(nil, s.spot)
+                if yards and yards <= ns.HERE_NEAR then return i > 1 end
+            end
+        end
+    end
+    return false
+end
+
+local xpRedraw
 local events = CreateFrame("Frame")
 Guide.eventFrame = events
 for _, event in ipairs({ "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "QUEST_ACCEPTED", "QUEST_TURNED_IN", "QUEST_REMOVED",
     "QUEST_LOG_UPDATE", "BAG_UPDATE_DELAYED", "PLAYER_LEVEL_UP", "TAXIMAP_CLOSED",
-    "PLAYER_DEAD", "PLAYER_ALIVE", "PLAYER_UNGHOST" }) do
+    "PLAYER_DEAD", "PLAYER_ALIVE", "PLAYER_UNGHOST", "GOSSIP_SHOW", "QUEST_GREETING", "QUEST_DETAIL",
+    "QUEST_DATA_LOAD_RESULT", "ZONE_CHANGED_NEW_AREA" }) do
     pcall(events.RegisterEvent, events, event)
 end
 local wait = 1
@@ -535,19 +690,36 @@ events:SetScript("OnUpdate", function(_, elapsed)
     wait = 1
     Guide.CheckArrow()
 end)
+-- The dungeon being guided, and the window open or closed, are kept through
+-- a /reload and a login (2026-12-07, the user: "can it remember my selected
+-- guide across reloads?", then "Logins too"; before, it was off at every login).
 events:SetScript("OnEvent", function(_, event)
     if event == "PLAYER_LOGIN" then
         ns.DB()
         WatchTomTomArrow() -- (whether TomTom's arrow is on the corpse)
-        -- Off at every login and /reload: no arrow, pin or window until it's
-        -- turned on (a dungeon picked, or a right-click on the minimap button
-        -- to go on with the last one).
-        local char = ns.CharDB()
-        if char.active then char.lastActive = char.active end
-        char.active, char.windowShown = nil, nil
         if ns.UI then ns.UI.Init() end
     end
+    if event == "QUEST_DATA_LOAD_RESULT" then
+        -- a quest's XP from the game: the dungeon list shows it (once, a moment later)
+        if ns.UI and ns.UI.IsOpen and ns.UI.IsOpen() and ns.UI.view == "list" and not xpRedraw then
+            xpRedraw = true
+            local after = C_Timer and C_Timer.After
+            if after then after(0.5, function() xpRedraw = nil ns.UI.Update() end) else xpRedraw = nil ns.UI.Update() end
+        end
+        return
+    end
     if not Guide.Active() then return end
+    if event == "GOSSIP_SHOW" then return Guide.OnGossip() end
+    if event == "ZONE_CHANGED_NEW_AREA" then
+        -- Into a town with someone to talk to (a hearth to Stormwind): they
+        -- come first now, so plan again; any other zone border plans nothing.
+        local after = C_Timer and C_Timer.After
+        local function Look() if Guide.TalkNearHere() then Guide.Refresh(false, true) end end
+        if after then after(1, Look) else Look() end
+        return
+    end
+    if event == "QUEST_GREETING" then return Guide.OnGreeting() end
+    if event == "QUEST_DETAIL" then return Guide.OnDetail() end
     if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" then
         -- the journal finishes its own data at login; the arrow after it
         if C_Timer and C_Timer.After then
@@ -559,8 +731,8 @@ events:SetScript("OnEvent", function(_, event)
         Guide.CheckArrow() -- dead: TomTom's corpse arrow leads; alive: the guide's is back
         return
     end
-    -- (A new zone plans nothing: the step the arrow is on stays, and the
-    -- order after it doesn't depend on where the character is.)
+    -- (A new zone plans nothing, unless someone to talk to is there: see
+    -- ZONE_CHANGED_NEW_AREA above.)
     if event == "TAXIMAP_CLOSED" then
         -- a flight master seen: a moment for the journal to note what's known now
         if C_Timer and C_Timer.After then C_Timer.After(1, function() Guide.Refresh() end) end

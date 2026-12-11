@@ -163,6 +163,53 @@ function ns.DungeonQuests(dungeon)
     return out
 end
 
+-- The XP a quest gives this character: the game's own figure, which depends
+-- on the character's level (GetQuestLogRewardXP, once the game has the
+-- quest's data: asked for here, QUEST_DATA_LOAD_RESULT says when it has it),
+-- else the journal's (its fallback table, then the quest's own; taken at
+-- some level, so a guess). Returns xp (nil: none known), and true when it's
+-- the game's.
+local xpAsked = {}
+function ns.QuestXP(q)
+    local id = q and q.id
+    if not id then return nil end
+    if type(GetQuestLogRewardXP) == "function" then
+        local ok, xp = pcall(GetQuestLogRewardXP, id)
+        local okCmp, more = pcall(function() return type(xp) == "number" and xp > 0 end) -- (a secret number can't be compared)
+        if ok and okCmp and more then return xp, true end
+    end
+    if not xpAsked[id] and C_QuestLog and type(C_QuestLog.RequestLoadQuestByID) == "function" then
+        xpAsked[id] = true
+        ns.Try(C_QuestLog.RequestLoadQuestByID, id)
+    end
+    local FDJ = ns.FDJ() or {}
+    local fallback = FDJ.FOREVER_QUEST_XP_FALLBACK and FDJ.FOREVER_QUEST_XP_FALLBACK[id]
+    return tonumber(fallback or q.liveXPFallback), false
+end
+
+-- A dungeon's quests' XP for this character: xp = what the ones not handed in
+-- yet give, xpAll = every one of them, xpDone = how many are handed in,
+-- xpGuess = some figure is the journal's, not the game's, xpUnknown = quests
+-- with no figure at all.
+function ns.DungeonXP(name)
+    local out = { xp = 0, xpAll = 0, xpDone = 0, xpGuess = false, xpUnknown = 0 }
+    for _, q in ipairs(ns.DungeonQuests(name)) do
+        local xp, live = ns.QuestXP(q)
+        if xp then
+            out.xpAll = out.xpAll + xp
+            if not live then out.xpGuess = true end
+        else
+            out.xpUnknown = out.xpUnknown + 1
+        end
+        if ns.TurnedIn(q.id) then
+            out.xpDone = out.xpDone + 1
+        elseif xp then
+            out.xp = out.xp + xp
+        end
+    end
+    return out
+end
+
 -- For the dungeon list: the level range, every boss with its level (the
 -- journal's verified boss levels; nil where it has none), the lowest and
 -- highest boss level, and how many quests this character can take there.
@@ -175,6 +222,7 @@ function ns.DungeonInfo(name)
     low = tonumber(low) or tonumber((level or ""):match("^(%d+)"))
     local info = { name = name, level = level, low = low, high = tonumber(high) or low,
         icon = data.icon, location = data.location, bosses = {}, quests = #ns.DungeonQuests(name) }
+    for k, v in pairs(ns.DungeonXP(name)) do info[k] = v end
     local levels = FDJ.BOSS_LEVELS or {}
     for _, boss in ipairs(type(data.bosses) == "table" and data.bosses or {}) do
         if type(boss) == "table" and type(boss.name) == "string" and boss.name ~= "Trash Drops" then
@@ -495,6 +543,12 @@ local TALK = { pickup = true, turnin = true }
 -- "A few steps away", in map widths: Menethil Harbor's quest givers are
 -- within 0.05 of each other on the Wetlands map.
 ns.NEARBY = 0.06
+-- Someone to talk to this near where the character stands (yards), on the
+-- same map (the city or zone they're in), comes
+-- before anything else: in Stormwind, its pick-ups before a trip to Westfall
+-- (the user: "it should route me to stormwind pickups first because they're
+-- nearest"), never saved for a later visit to save a few yards overall.
+ns.HERE_NEAR = 800
 
 -- Two talking steps at the same person: the same name ("Rethiel the
 -- Greenwarden, Wetlands" and "Rethiel the Greenwarden, The Green Belt,
@@ -527,7 +581,8 @@ ns.SameNpc = SameNpc
 -- the ones before it in its chain. A change is proposed by a straight-line
 -- guess (asks nothing) and made only when the journal's own costs agree; at
 -- most ns.IMPROVE_CHECKS such checks a plan, each a few questions at most.
--- The first stop stays put when it's the step the arrow is on; the dungeon
+-- The first stops stay put when they're people to talk to where the
+-- character stands, or the step the arrow is on; the dungeon
 -- itself stays last.
 ns.IMPROVE_CHECKS, ns.IMPROVE_GUESS, ns.IMPROVE_GAIN, ns.IMPROVE_TURN = 40, 30, 15, 6
 function ns.ImproveOrder(list, keepFirst, keys, edge)
@@ -545,7 +600,15 @@ function ns.ImproveOrder(list, keepFirst, keys, edge)
         end
     end
     local n = #stops
-    local lo, hi = keepFirst and 2 or 1, n
+    -- keepFirst: how many of the first steps stay where they are (true: one)
+    local keepN = keepFirst == true and 1 or tonumber(keepFirst) or 0
+    local fixedStops, counted = 0, 0
+    for i, s in ipairs(stops) do
+        if counted >= keepN then break end
+        counted, fixedStops = counted + #s.tasks, i
+    end
+    keepFirst = fixedStops > 0
+    local lo, hi = fixedStops + 1, n
     for i = 1, n do
         local s = stops[i]
         if not s.at then return list end
@@ -578,7 +641,7 @@ function ns.ImproveOrder(list, keepFirst, keys, edge)
     local function From(i) return i >= 1 and stops[i].at or nil end
     local function E(f, i, j)
         if j > n or j < 1 then return 0 end
-        if i < 1 and keepFirst then return 0 end -- (the first stop is fixed: what leads to it never changes)
+        if i < 1 and keepFirst then return 0 end -- (the first stops are fixed: what leads to them never changes)
         return f(From(i), stops[j].at)
     end
     local function G(i, j) return E(edge.guess, i, j) end
@@ -714,6 +777,15 @@ local function Order(tasks, first)
         end
         return true
     end
+    -- Straight-line yards from a world position to a task's place (nil: can't tell).
+    local function Straight(w, t)
+        local b = w and ns.WorldOf(t.spot)
+        if not b or b[1] ~= w[1] then return nil end
+        local dx, dy = w[2] - b[2], w[3] - b[3]
+        return math.sqrt(dx * dx + dy * dy)
+    end
+    local me = ns.PlayerSpot()
+    local lead, leadCount = hereWorld ~= nil and me ~= nil, 0
     local last
     for _ = 1, #tasks do
         local best, bestCost
@@ -722,7 +794,23 @@ local function Order(tasks, first)
         -- own quest) there and then, never on a second trip. Then anyone a
         -- few steps away (the same town), nearest first.
         local here = last and last.spot
-        if first and #out == 0 then
+        -- Someone to talk to where the character stands: first of all, the
+        -- nearest of them next, before the arrow's step and before any trip.
+        if lead then
+            local bestYards
+            for _, t in ipairs(tasks) do
+                if not placed[t.key] and Ready(t) and TALK[t.kind] and t.spot and t.spot.mapID == me.mapID
+                    and (t.tier or ns.TIER_OUTSIDE) == ns.TIER_OUTSIDE then
+                    local fromMe = Straight(hereWorld, t)
+                    if fromMe and fromMe <= ns.HERE_NEAR then
+                        local d = Straight(posWorld or hereWorld, t) or fromMe
+                        if not bestYards or d < bestYards then best, bestYards = t, d end
+                    end
+                end
+            end
+            if best then leadCount = leadCount + 1 else lead = false end
+        end
+        if not best and first and #out == leadCount then
             for _, t in ipairs(tasks) do
                 if t.key == first and Ready(t) then best = t break end
             end
@@ -787,7 +875,9 @@ local function Order(tasks, first)
         lastKey, last = best.key, best
         if best.spot then pos, posKey, posWorld, posTask = best.spot, keys[best], ns.WorldOf(best.spot), best end
     end
-    out = ns.ImproveOrder(out, first ~= nil and out[1] ~= nil and out[1].key == first, keys,
+    local fixed = leadCount
+    if first ~= nil and out[fixed + 1] ~= nil and out[fixed + 1].key == first then fixed = fixed + 1 end
+    out = ns.ImproveOrder(out, fixed, keys,
         { known = EdgeKnown, ask = EdgeAsk, guess = EdgeGuess })
     for _, t in ipairs(tasks) do -- a loop in the data: never lose a task
         if not placed[t.key] then out[#out + 1] = t end
